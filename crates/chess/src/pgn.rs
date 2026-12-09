@@ -263,23 +263,29 @@ impl PgnGame {
         let mut tags = Vec::new();
         let mut movetext = String::new();
         let mut in_movetext = false;
+        // Inside a `{…}` comment that began on an earlier line, a line's text belongs to the
+        // comment, even when it starts with `[` or `%`.
+        let mut in_comment = false;
         for line in text.lines() {
             let trimmed = line.trim();
-            if trimmed.starts_with('%') {
-                continue;
-            }
-            if !in_movetext && trimmed.starts_with('[') {
-                tags.push(parse_tag(trimmed)?);
-                continue;
-            }
-            if trimmed.is_empty() {
-                continue;
-            }
-            if in_movetext && trimmed.starts_with('[') {
-                // The next game's tags: only the first game is read.
-                break;
+            if !in_comment {
+                if trimmed.starts_with('%') {
+                    continue;
+                }
+                if !in_movetext && trimmed.starts_with('[') {
+                    tags.push(parse_tag(trimmed)?);
+                    continue;
+                }
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if in_movetext && trimmed.starts_with('[') {
+                    // The next game's tags: only the first game is read.
+                    break;
+                }
             }
             in_movetext = true;
+            in_comment = in_comment_after(line, in_comment);
             movetext.push_str(line);
             movetext.push('\n');
         }
@@ -776,20 +782,25 @@ pub fn commands(comment: &str) -> (String, Vec<Command>) {
 }
 
 /// Splits a PGN file into its games' texts (a game starts with a tag line after the previous
-/// game's moves).
+/// game's moves). A line inside a `{…}` comment that spans lines is part of the moves, even
+/// when it starts with `[`.
 pub fn split_games(text: &str) -> Vec<&str> {
     let mut games = Vec::new();
     let mut start = 0;
     let mut seen_moves = false;
+    let mut in_comment = false;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && seen_moves {
+        if in_comment {
+            in_comment = in_comment_after(line, true);
+        } else if trimmed.starts_with('[') && seen_moves {
             games.push(&text[start..offset]);
             start = offset;
             seen_moves = false;
         } else if !trimmed.is_empty() && !trimmed.starts_with('[') && !trimmed.starts_with('%') {
             seen_moves = true;
+            in_comment = in_comment_after(line, false);
         }
         offset += line.len();
     }
@@ -797,6 +808,24 @@ pub fn split_games(text: &str) -> Vec<&str> {
         games.push(&text[start..]);
     }
     games
+}
+
+/// Whether a movetext line ends inside a `{…}` comment, given whether it began inside one.
+///
+/// A brace comment may span lines (PGN standard, section 5), so a reader that looks at a
+/// line's first character, to find the next game's tags or a `%` escape, must know whether
+/// that line continues a comment. Braces don't nest, and a `;` outside a brace comment runs to
+/// the end of its line, so a `{` after it opens nothing.
+fn in_comment_after(line: &str, mut in_comment: bool) -> bool {
+    for c in line.chars() {
+        match c {
+            '}' if in_comment => in_comment = false,
+            '{' if !in_comment => in_comment = true,
+            ';' if !in_comment => break,
+            _ => {}
+        }
+    }
+    in_comment
 }
 
 /// Reads a tag pair line, `[Name "Value"]`.
@@ -1071,6 +1100,59 @@ mod tests {
         assert_eq!(games.len(), 2);
         assert_eq!(PgnGame::parse(games[1]).unwrap().moves.len(), 3);
         assert!(split_games("").is_empty());
+    }
+
+    /// A game with two-command comments, `{[%eval …] [%note …]}`, that `to_pgn` wraps so that
+    /// a line starts with `[%note`: a plain comment on the first move is lengthened until the
+    /// writer's line break falls there.
+    fn game_with_wrapped_commands() -> PgnGame {
+        let moves = [
+            "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6",
+        ];
+        for pad in 1..LINE_WIDTH {
+            let mut game = play(&moves);
+            game.set_tag("Event", "Wrapped comments");
+            game.comments[0] = Some("x".repeat(pad));
+            for i in 1..game.moves.len() {
+                game.comments[i] = Some(format!("[%eval 0.{i}7] [%note {i}]"));
+            }
+            if game.to_pgn().lines().any(|l| l.starts_with("[%note")) {
+                return game;
+            }
+        }
+        panic!("no padding makes a line start with a command");
+    }
+
+    #[test]
+    fn a_wrapped_comment_that_starts_a_line_with_a_bracket_round_trips() {
+        let game = game_with_wrapped_commands();
+        let pgn = game.to_pgn();
+        let back = PgnGame::parse(&pgn).unwrap();
+        assert_eq!(back.moves, game.moves);
+        assert_eq!(back.comments, game.comments);
+        assert_eq!(back.to_pgn(), pgn);
+        assert_eq!(split_games(&pgn), vec![pgn.as_str()]);
+    }
+
+    #[test]
+    fn tag_lines_still_split_games_after_wrapped_comments() {
+        let first = game_with_wrapped_commands().to_pgn();
+        let text = format!("{first}\n[Event \"b\"]\n1. d4 {{a\n[%x 1] still a comment}} d5 *\n");
+        let games = split_games(&text);
+        assert_eq!(games.len(), 2, "{games:?}");
+        assert_eq!(PgnGame::parse(games[0]).unwrap().moves.len(), 8);
+        let second = PgnGame::parse(games[1]).unwrap();
+        assert_eq!(second.moves.len(), 2);
+        assert_eq!(
+            second.comments[0].as_deref(),
+            Some("a [%x 1] still a comment")
+        );
+        // Reading the whole file still stops at the second game's tags.
+        assert_eq!(PgnGame::parse(&text).unwrap().moves.len(), 8);
+        // A `{` in a `;` comment opens nothing, so the next tag line still splits.
+        let semicolon = "[Event \"a\"]\n1. e4 ; a { here\n*\n[Event \"b\"]\n1. d4 *\n";
+        assert_eq!(split_games(semicolon).len(), 2);
+        assert_eq!(PgnGame::parse(semicolon).unwrap().moves.len(), 1);
     }
 
     #[test]
