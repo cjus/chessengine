@@ -53,8 +53,10 @@ shakmaty-syzygy (GPL-3.0-or-later), so that program as a whole is under the GNU 
 License 3.0 or later (LICENSE-GPL-3.0). Its source is at https://github.com/cjus/chessengine."
 fi
 
-cargo about generate --locked "${SCOPE[@]}" -c scripts/notices/about.toml -o "$CRATES" scripts/notices/notices.hbs
-cargo about generate --locked "${SCOPE[@]}" -c scripts/notices/about.toml -o "$FOLDERS" scripts/notices/crates.hbs
+# `${SCOPE[@]+...}`: macOS's bash 3.2 calls an empty array unbound under `set -u`, which stopped
+# the direct (Syzygy) build's notices there with "SCOPE[@]: unbound variable".
+cargo about generate --locked ${SCOPE[@]+"${SCOPE[@]}"} -c scripts/notices/about.toml -o "$CRATES" scripts/notices/notices.hbs
+cargo about generate --locked ${SCOPE[@]+"${SCOPE[@]}"} -c scripts/notices/about.toml -o "$FOLDERS" scripts/notices/crates.hbs
 
 RULE="--------------------------------------------------------------------------------"
 {
