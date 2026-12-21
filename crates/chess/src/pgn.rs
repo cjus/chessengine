@@ -660,6 +660,10 @@ const MAX_EVALUATION_PAWNS: f64 = 100_000.0;
 impl Command {
     /// The time on the clock that a `%clk` command says, `h:mm:ss` with an optional
     /// fraction of a second (`0:04:52.3`), or `mm:ss`; `None` for any other command or value.
+    ///
+    /// A value too large for a [`Duration`](std::time::Duration) (a malformed or hostile
+    /// comment such as `%clk 18446744073709551615:00:00`) is `None` too, never a panic: the
+    /// hours, the minutes and the fraction are added with checked arithmetic.
     pub fn clock(&self) -> Option<std::time::Duration> {
         if self.name != "clk" {
             return None;
@@ -677,8 +681,11 @@ impl Command {
             return None;
         }
         let hours = hours.unwrap_or(0);
-        let whole = hours.checked_mul(3600)?.checked_add(minutes * 60)?;
-        Some(std::time::Duration::from_secs(whole) + std::time::Duration::from_secs_f64(seconds))
+        let whole = hours
+            .checked_mul(3600)?
+            .checked_add(minutes.checked_mul(60)?)?;
+        std::time::Duration::from_secs(whole)
+            .checked_add(std::time::Duration::from_secs_f64(seconds))
     }
 
     /// The evaluation that a `%eval` command says: pawns (`0.31`, `-1.2`) or a mate
@@ -1278,7 +1285,7 @@ mod tests {
             name: name.into(),
             value: value.into(),
         };
-        let clock = |value| command("clk", value).clock();
+        let clock = |value: &str| command("clk", value).clock();
         let ms = std::time::Duration::from_millis;
         assert_eq!(clock("1:02:03"), Some(ms(3_723_000)));
         assert_eq!(clock("0:00:09.5"), Some(ms(9_500)));
@@ -1287,6 +1294,32 @@ mod tests {
             assert_eq!(clock(bad), None, "{bad}");
         }
         assert_eq!(command("emt", "0:00:03").clock(), None);
+
+        // Values too large for a `Duration` are no clock, not a panic.
+        let max = u64::MAX;
+        let huge_hours = max / 3600;
+        for bad in [
+            format!("{max}:00:00"),
+            format!("{}:00:00", huge_hours + 1),
+            format!("{max}:00"),
+            format!("{}:00", max / 60 + 1),
+            format!("{huge_hours}:59:59"),
+            format!("{huge_hours}:59:59.999"),
+            // The whole seconds fit; adding the seconds field carries past the limit.
+            format!("{huge_hours}:00:16"),
+            format!("{}:59.5", max / 60),
+            "0:00:1e400".to_string(),
+            "0:00:NaN".to_string(),
+            "0:00:inf".to_string(),
+            "99999999999999999999999:00:00".to_string(),
+        ] {
+            assert_eq!(clock(&bad), None, "{bad}");
+        }
+        // The largest clocks that fit still read.
+        let fits = |value: &str| clock(value).is_some();
+        assert!(fits(&format!("{huge_hours}:00:00")), "largest hours");
+        assert!(fits(&format!("{}:00", max / 60)), "largest minutes");
+        assert!(fits(&format!("{huge_hours}:00:15.5")), "largest seconds");
 
         let eval = |value| command("eval", value).evaluation();
         assert_eq!(eval("0.31"), Some(Evaluation::Centipawns(31)));
